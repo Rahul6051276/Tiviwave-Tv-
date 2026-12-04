@@ -120,7 +120,9 @@ fun HomeTvScreen(
             epgByChannelId = uiState.epgByChannelId,
             onZapChannel = viewModel::zapLiveChannel,
             onSwitchLiveChannel = { ch -> viewModel.openFullScreenPlayer(ch, uiState.liveZapQueue) },
-            onRefreshStream = { resumePosMs -> viewModel.refreshActivePlayerStream(resumePosMs) },
+            onRefreshStream = { resumePosMs, silent ->
+                viewModel.refreshActivePlayerStream(resumePosMs, silent)
+            },
             onToggleFavorite = viewModel::toggleFavorite,
             onSaveResumePosition = viewModel::saveResumePosition,
             onExitPlayer = viewModel::closeFullScreenPlayer,

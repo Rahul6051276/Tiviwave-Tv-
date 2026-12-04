@@ -321,6 +321,12 @@ class IptvRepository(context: Context) {
         )
     }
 
+    suspend fun sendStalkerPlaybackHeartbeat(item: MediaItem) {
+        val source = dao.getPlaylistById(item.sourceId)?.toModel() ?: return
+        if (source.type != SourceType.STALKER) return
+        stalkerService.sendWatchdogHeartbeat(source, isLive = item.type == com.example.models.ContentType.LIVE)
+    }
+
     suspend fun fetchSeriesSeasons(seriesItem: MediaItem): List<SeasonGroup> {
         val source = dao.getPlaylistById(seriesItem.sourceId)?.toModel() ?: return emptyList()
         return when (source.type) {

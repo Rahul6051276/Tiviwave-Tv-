@@ -1781,6 +1781,39 @@ class StalkerService {
     }
 
     /**
+     * Silent background MAG/STB watchdog heartbeat (`type=watchdog&action=get_events`).
+     * Keeps the Stalker portal session & active VOD/Live stream token alive during long movies
+     * so the server does not expire or kick the stream mid-playback.
+     */
+    suspend fun sendWatchdogHeartbeat(
+        source: PlaylistSource,
+        isLive: Boolean
+    ) = withContext(Dispatchers.IO) {
+        runCatching {
+            val session = ensureSession(source, forceRefresh = false)
+            val playType = if (isLive) "1" else "2" // 1 = TV, 2 = Video Club (VOD)
+            val body = executeSessionRequest(
+                session = session,
+                params = mapOf(
+                    "type" to "watchdog",
+                    "action" to "get_events",
+                    "cur_play_type" to playType,
+                    "event_active_id" to "0",
+                    "init" to "0"
+                ),
+                source = source,
+                readTimeoutSec = FAST_READ_TIMEOUT_SEC
+            )
+            // If the portal reports session expired in the background, silently re-handshake
+            // so the session token is already fresh if the user seeks later.
+            if (body.contains("Authorization failed", ignoreCase = true)) {
+                sessionCache.remove(buildSessionCacheKey(source))
+                ensureSession(source, forceRefresh = true)
+            }
+        }
+    }
+
+    /**
      * Fetches short EPG entries directly from a Stalker Portal for a live channel.
      */
     suspend fun fetchShortEpg(

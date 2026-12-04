@@ -92,6 +92,7 @@ import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import com.example.models.AspectRatioMode
@@ -141,8 +142,8 @@ internal fun buildMedia3DataSourceFactory(headers: Map<String, String>): DataSou
     if (routing.isConnected && routing.activeNode != null) {
         val httpClient = RoutingManager.buildHttpClient(
             customHeaders = headers,
-            connectTimeoutSec = 8L,
-            readTimeoutSec = 12L
+            connectTimeoutSec = 15L,
+            readTimeoutSec = 30L
         )
         return OkHttpDataSource.Factory(httpClient)
     }
@@ -154,12 +155,14 @@ internal fun buildMedia3DataSourceFactory(headers: Map<String, String>): DataSou
 
     val filteredHeaders = headers.filter { (k, v) ->
         k.isNotBlank() && v.isNotBlank() && !k.equals("User-Agent", ignoreCase = true)
+    }.toMutableMap().apply {
+        putIfAbsent("Connection", "keep-alive")
     }
 
     return DefaultHttpDataSource.Factory()
         .setUserAgent(userAgent)
-        .setConnectTimeoutMs(8_000)
-        .setReadTimeoutMs(12_000)
+        .setConnectTimeoutMs(15_000)
+        .setReadTimeoutMs(30_000)
         .setAllowCrossProtocolRedirects(true)
         .apply {
             if (filteredHeaders.isNotEmpty()) {
@@ -206,7 +209,7 @@ fun TvPlayerScreen(
     epgByChannelId: Map<String, List<EpgProgram>>,
     onZapChannel: (Int) -> Unit,
     onSwitchLiveChannel: (MediaItem) -> Unit,
-    onRefreshStream: (Long?) -> Unit,
+    onRefreshStream: (Long?, Boolean) -> Unit,
     onToggleFavorite: (MediaItem) -> Unit,
     onSaveResumePosition: (String, Long, Long) -> Unit,
     onExitPlayer: () -> Unit,
@@ -229,6 +232,8 @@ fun TvPlayerScreen(
 
     var isPlaying by remember { mutableStateOf(true) }
     var isBuffering by remember { mutableStateOf(true) }
+    var showBufferingSpinner by remember(item.id) { mutableStateOf(false) }
+    var hasRenderedFirstFrame by remember(item.id) { mutableStateOf(false) }
     var playbackError by remember(item.id, resolvedStream?.url, resolvedStream?.resolvedAtMs) { mutableStateOf<String?>(null) }
     var reconnectAttempt by remember(item.id) { mutableIntStateOf(0) }
     var isAutoRecovering by remember(item.id) { mutableStateOf(false) }
@@ -287,6 +292,16 @@ fun TvPlayerScreen(
         }
     }
 
+    // Debounce buffering spinner by 900ms so brief network micro-buffers never flicker on screen
+    LaunchedEffect(isBuffering, isAutoRecovering) {
+        if (isBuffering || isAutoRecovering) {
+            delay(900L)
+            showBufferingSpinner = isBuffering || isAutoRecovering
+        } else {
+            showBufferingSpinner = false
+        }
+    }
+
     // Keep desiredSeekPositionMs synced whenever ViewModel updates target seek position
     LaunchedEffect(initialSeekPositionMs) {
         if (!isLive && initialSeekPositionMs > 0L && pendingSeekTargetMs == null) {
@@ -295,41 +310,63 @@ fun TvPlayerScreen(
         }
     }
 
-    // Build Media3 ExoPlayer with decoder fallback & fresh-token reload (`resolvedAtMs`)
-    val exoPlayer = remember(resolvedStream?.url, resolvedStream?.headers, resolvedStream?.resolvedAtMs) {
-        val headers = resolvedStream?.headers.orEmpty()
-        val dataSourceFactory = buildMedia3DataSourceFactory(headers)
+    // Build ONE persistent Media3 ExoPlayer per item so silent token refreshes swap MediaSource
+    // in-place without destroying the surface or flashing a black screen.
+    // For VOD/Movies: tight active-socket window (min=45s, max=55s) + 30s backBuffer ensures
+    // continuous TCP reads every ~5-10s (preventing IPTV server idle disconnects) AND makes
+    // +/-15s seeks instant from RAM with zero network requests!
+    val exoPlayer = remember(item.id) {
         val renderersFactory = DefaultRenderersFactory(context)
             .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER)
             .setEnableDecoderFallback(true)
-        val loadControl = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(15_000, 60_000, 1_000, 2_200)
-            .build()
-
-        val startSeekPos = if (!isLive) {
-            desiredSeekPositionMs.takeIf { it > 2_000L } ?: initialSeekPositionMs.takeIf { it > 2_000L } ?: 0L
+        val loadControl = if (isLive) {
+            DefaultLoadControl.Builder()
+                .setBufferDurationsMs(8_000, 24_000, 1_000, 2_000)
+                .build()
         } else {
-            0L
+            DefaultLoadControl.Builder()
+                .setBufferDurationsMs(45_000, 55_000, 1_500, 2_500)
+                .setBackBuffer(30_000, true)
+                .build()
         }
 
         ExoPlayer.Builder(context, renderersFactory)
-            .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
             .setLoadControl(loadControl)
             .build()
             .apply {
                 playWhenReady = true
-                if (!resolvedStream?.url.isNullOrBlank()) {
-                    setMediaItem(buildMedia3MediaItem(resolvedStream!!.url))
-                    if (startSeekPos > 2_000L) {
-                        seekTo(startSeekPos)
-                    }
-                    prepare()
-                }
             }
     }
 
-    // Debounced seek helper: merges rapid D-Pad Right/Left presses into ONE clean HTTP Range seek
-    // so single-use Stalker play_tokens are not burned by 5 aborted seek requests in 1 second.
+    // Load or silently hot-swap MediaSource in-place whenever a stream URL or refreshed token arrives
+    LaunchedEffect(exoPlayer, resolvedStream?.url, resolvedStream?.resolvedAtMs) {
+        val stream = resolvedStream ?: return@LaunchedEffect
+        if (stream.url.isBlank()) return@LaunchedEffect
+
+        val dataSourceFactory = buildMedia3DataSourceFactory(stream.headers)
+        val mediaSource = DefaultMediaSourceFactory(dataSourceFactory)
+            .setLoadErrorHandlingPolicy(DefaultLoadErrorHandlingPolicy(6))
+            .createMediaSource(buildMedia3MediaItem(stream.url))
+
+        val startSeekPos = if (!isLive) {
+            desiredSeekPositionMs.takeIf { it > 2_000L }
+                ?: initialSeekPositionMs.takeIf { it > 2_000L }
+                ?: C.TIME_UNSET
+        } else {
+            C.TIME_UNSET
+        }
+
+        if (startSeekPos != C.TIME_UNSET) {
+            exoPlayer.setMediaSource(mediaSource, startSeekPos)
+        } else {
+            exoPlayer.setMediaSource(mediaSource)
+        }
+        exoPlayer.playWhenReady = true
+        exoPlayer.prepare()
+    }
+
+    // Debounced seek helper: merges rapid D-Pad Right/Left presses into ONE clean seek
+    // so single-use Stalker play_tokens are not burned by multiple aborted HTTP Range requests.
     fun requestDebouncedSeek(deltaMs: Long) {
         if (isLive) return
         val basePos = pendingSeekTargetMs
@@ -350,8 +387,8 @@ fun TvPlayerScreen(
             pendingSeekTargetMs = null
             desiredSeekPositionMs = commitTarget
             if (exoPlayer.playbackState == Player.STATE_IDLE || playbackError != null) {
-                // Stream already failed or went idle: refresh Stalker token and jump straight to target
-                onRefreshStream(commitTarget)
+                // Stream already went idle: silently refresh Stalker token and jump straight to target
+                onRefreshStream(commitTarget, true)
             } else {
                 exoPlayer.seekTo(commitTarget)
                 exoPlayer.playWhenReady = true
@@ -365,9 +402,17 @@ fun TvPlayerScreen(
                 isPlaying = playing
             }
 
+            override fun onRenderedFirstFrame() {
+                hasRenderedFirstFrame = true
+                isAutoRecovering = false
+                playbackError = null
+                reconnectAttempt = 0
+            }
+
             override fun onPlaybackStateChanged(playbackState: Int) {
                 isBuffering = playbackState == Player.STATE_BUFFERING
                 if (playbackState == Player.STATE_READY) {
+                    hasRenderedFirstFrame = true
                     recoveryJob?.cancel()
                     isAutoRecovering = false
                     playbackError = null
@@ -472,10 +517,11 @@ fun TvPlayerScreen(
                                 (!isLive && isHttpOrTokenError) ||
                                 nextTry >= 2
 
-                        delay(if (nextTry == 1) 450L else 1_000L * nextTry)
+                        delay(if (nextTry == 1) 250L else 900L * nextTry)
 
                         if (shouldRefreshTokenImmediately) {
-                            onRefreshStream(if (isLive) null else resumeAtMs)
+                            // Always refresh silently in the background so no popup interrupts the movie
+                            onRefreshStream(if (isLive) null else resumeAtMs, true)
                         } else {
                             val currentUrl = resolvedStream?.url.orEmpty()
                             val altLiveUrl = when {
@@ -486,7 +532,12 @@ fun TvPlayerScreen(
                                 else -> null
                             }
                             if (altLiveUrl != null) {
-                                exoPlayer.setMediaItem(buildMedia3MediaItem(altLiveUrl))
+                                val altSource = DefaultMediaSourceFactory(
+                                    buildMedia3DataSourceFactory(resolvedStream?.headers.orEmpty())
+                                )
+                                    .setLoadErrorHandlingPolicy(DefaultLoadErrorHandlingPolicy(6))
+                                    .createMediaSource(buildMedia3MediaItem(altLiveUrl))
+                                exoPlayer.setMediaSource(altSource)
                             }
                             exoPlayer.prepare()
                             if (!isLive && resumeAtMs > 2_000L) {
@@ -517,7 +568,7 @@ fun TvPlayerScreen(
         }
     }
 
-    // Only poll playback position for VOD/Series so Live TV avoids unnecessary 1-second recompositions
+    // Only poll playback position for VOD/Series; save resume every 30s to avoid frequent Room re-emissions
     LaunchedEffect(exoPlayer, item.id, isLive) {
         if (isLive) return@LaunchedEffect
         var tick = 0
@@ -535,7 +586,7 @@ fun TvPlayerScreen(
             val d = exoPlayer.duration
             if (d > 0L && d != C.TIME_UNSET) durationMs = d
             tick++
-            if (tick % 10 == 0 && desiredSeekPositionMs > 5_000L) {
+            if (tick % 30 == 0 && desiredSeekPositionMs > 5_000L) {
                 onSaveResumePosition(item.id, desiredSeekPositionMs, durationMs)
             }
         }
@@ -677,9 +728,14 @@ fun TvPlayerScreen(
             )
         }
 
-        // Non-blocking Buffering / Resolving / Error Status Pill (max 2 auto-recoveries, never traps D-Pad zap!)
-        if (isResolvingStream || isBuffering || isAutoRecovering || playbackError != null || resolveError != null) {
-            val isTerminalError = !isResolvingStream && !isAutoRecovering && (resolveError != null || playbackError != null)
+        // Cinema-clean status indicator:
+        // - During normal movie watching & silent background token refresh: NEVER show an intrusive
+        //   "Refreshing stream token..." center banner; only show a subtle small spinner if buffering
+        //   actually lasts > 900ms.
+        // - Only show a full status pill on initial connect (before first frame) or after all retries fail.
+        val isTerminalError = !isResolvingStream && !isAutoRecovering && (resolveError != null || playbackError != null)
+        val showInitialConnectPill = !hasRenderedFirstFrame && isResolvingStream
+        if (isTerminalError || showInitialConnectPill) {
             Box(
                 modifier = Modifier
                     .align(Alignment.Center)
@@ -705,19 +761,10 @@ fun TvPlayerScreen(
                     }
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         val statusText = when {
-                            isResolvingStream -> if (!isLive && desiredSeekPositionMs > 5_000L) {
-                                "Refreshing stream token & resuming at ${formatDurationMs(desiredSeekPositionMs)}..."
-                            } else {
-                                "Connecting to stream..."
-                            }
-                            isAutoRecovering -> if (!isLive && desiredSeekPositionMs > 5_000L) {
-                                "Refreshing token ($reconnectAttempt/$MAX_AUTO_RECONNECTS) • ${formatDurationMs(desiredSeekPositionMs)}"
-                            } else {
-                                "Recovering stream ($reconnectAttempt/$MAX_AUTO_RECONNECTS)..."
-                            }
+                            showInitialConnectPill -> "Connecting to stream..."
                             resolveError != null -> "Stream unavailable ($resolveError)"
                             playbackError != null -> "Stream unavailable ($playbackError)"
-                            else -> "Buffering..."
+                            else -> "Connecting..."
                         }
                         Text(
                             text = statusText,
@@ -729,7 +776,7 @@ fun TvPlayerScreen(
                                 text = if (isLive) {
                                     "▲▼ Zap Channel  •  OK Channel List  •  Right/Menu Retry  •  Back Exit"
                                 } else {
-                                    "Press Right/Menu to Retry or Back to Exit"
+                                    "Press Menu/Up to Reconnect or Back to Exit"
                                 },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = TextSecondary
@@ -738,6 +785,14 @@ fun TvPlayerScreen(
                     }
                 }
             }
+        } else if (showBufferingSpinner && !isTerminalError) {
+            CircularProgressIndicator(
+                color = BroadcastCyan.copy(alpha = 0.85f),
+                strokeWidth = 3.dp,
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .size(34.dp)
+            )
         }
 
         // Top-Right Compact Aspect Badge
@@ -1007,7 +1062,7 @@ fun TvPlayerScreen(
                             icon = Icons.Default.Refresh,
                             onClick = {
                                 val pos = if (isLive) null else (pendingSeekTargetMs ?: desiredSeekPositionMs.takeIf { it > 2_000L } ?: currentPosMs)
-                                onRefreshStream(pos)
+                                onRefreshStream(pos, false)
                             },
                             testTag = "player_reconnect_button"
                         )

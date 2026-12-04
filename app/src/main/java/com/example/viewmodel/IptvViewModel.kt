@@ -108,6 +108,7 @@ class IptvViewModel(application: Application) : AndroidViewModel(application) {
 
     private var previewJob: Job? = null
     private var playerResolveJob: Job? = null
+    private var stalkerHeartbeatJob: Job? = null
     private var epgFetchJob: Job? = null
     private var categorySyncJob: Job? = null
     private val autoSyncedCategoryKeys = mutableSetOf<String>()
@@ -714,15 +715,32 @@ class IptvViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
 
-        resolveAndSetPlayerStream(item, forceRefreshLink)
+        resolveAndSetPlayerStream(item, forceRefreshLink, silent = false)
+        startStalkerHeartbeatIfNeeded(item, isStalker)
+    }
+
+    /**
+     * Silently keeps the Stalker portal session & token alive in the background every 75 seconds
+     * while watching a movie or live channel, without ever interrupting playback or showing UI banners.
+     */
+    private fun startStalkerHeartbeatIfNeeded(item: MediaItem, isStalker: Boolean) {
+        stalkerHeartbeatJob?.cancel()
+        if (!isStalker) return
+        stalkerHeartbeatJob = viewModelScope.launch {
+            while (true) {
+                kotlinx.coroutines.delay(75_000L)
+                if (_uiState.value.playerItem?.id != item.id) break
+                repository.sendStalkerPlaybackHeartbeat(item)
+            }
+        }
     }
 
     /**
      * Refreshes the active player stream with a brand-new Stalker handshake + `create_link` token
-     * while preserving `resumePositionMs` so seeking/fast-forwarding a movie resumes cleanly at
-     * the exact timestamp instead of failing or resetting to 00:00.
+     * while preserving `resumePositionMs`. When `silent = true`, the refresh happens completely
+     * in the background without displaying any "Refreshing stream token..." center overlay.
      */
-    fun refreshActivePlayerStream(resumePositionMs: Long? = null) {
+    fun refreshActivePlayerStream(resumePositionMs: Long? = null, silent: Boolean = true) {
         val current = _uiState.value.playerItem ?: return
         val preservedPos = if (current.type == ContentType.LIVE) {
             0L
@@ -733,29 +751,39 @@ class IptvViewModel(application: Application) : AndroidViewModel(application) {
         if (current.type != ContentType.LIVE && preservedPos > 5_000L) {
             saveResumePosition(current.id, preservedPos, current.durationMs)
         }
-        resolveAndSetPlayerStream(current, forceRefreshLink = true)
+        resolveAndSetPlayerStream(current, forceRefreshLink = true, silent = silent)
     }
 
-    private fun resolveAndSetPlayerStream(item: MediaItem, forceRefreshLink: Boolean) {
+    private fun resolveAndSetPlayerStream(
+        item: MediaItem,
+        forceRefreshLink: Boolean,
+        silent: Boolean = false
+    ) {
         playerResolveJob?.cancel()
         playerResolveJob = viewModelScope.launch {
-            _uiState.update { it.copy(isResolvingPlayerStream = true, playerError = null) }
+            if (!silent) {
+                _uiState.update { it.copy(isResolvingPlayerStream = true, playerError = null) }
+            }
             runCatching {
                 repository.resolvePlayableStream(item, forceRefresh = forceRefreshLink)
             }.onSuccess { resolved ->
-                _uiState.update {
-                    it.copy(
-                        isResolvingPlayerStream = false,
-                        playerStream = resolved,
-                        playerError = null
-                    )
+                if (_uiState.value.playerItem?.id == item.id) {
+                    _uiState.update {
+                        it.copy(
+                            isResolvingPlayerStream = false,
+                            playerStream = resolved,
+                            playerError = null
+                        )
+                    }
                 }
             }.onFailure { err ->
-                _uiState.update {
-                    it.copy(
-                        isResolvingPlayerStream = false,
-                        playerError = err.message ?: "Failed to resolve stream URL"
-                    )
+                if (_uiState.value.playerItem?.id == item.id) {
+                    _uiState.update {
+                        it.copy(
+                            isResolvingPlayerStream = false,
+                            playerError = if (silent) it.playerError else (err.message ?: "Failed to resolve stream URL")
+                        )
+                    }
                 }
             }
         }
@@ -786,6 +814,7 @@ class IptvViewModel(application: Application) : AndroidViewModel(application) {
 
     fun closeFullScreenPlayer() {
         playerResolveJob?.cancel()
+        stalkerHeartbeatJob?.cancel()
         _uiState.update {
             it.copy(
                 playerItem = null,
