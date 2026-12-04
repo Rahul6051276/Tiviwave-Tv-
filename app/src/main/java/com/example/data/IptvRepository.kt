@@ -277,6 +277,35 @@ class IptvRepository(context: Context) {
         return totalImported to activeId
     }
 
+    /**
+     * Deep-syncs a single Stalker category on demand (up to 60 pages) and upserts items into Room
+     * while preserving existing favorites and playback resume positions.
+     */
+    suspend fun syncSingleStalkerCategory(category: ContentCategory): Int {
+        val source = dao.getPlaylistById(category.sourceId)?.toModel() ?: return 0
+        if (source.type != SourceType.STALKER) return 0
+
+        val fetched = stalkerService.fetchCategoryItems(source, category)
+        if (fetched.isEmpty()) return 0
+
+        val existingById = dao.getMediaItemsForSource(source.id).associateBy { it.id }
+        val merged = fetched.map { item ->
+            val prev = existingById[item.id]
+            if (prev != null) {
+                item.copy(
+                    isFavorite = prev.isFavorite,
+                    resumePositionMs = prev.resumePositionMs,
+                    durationMs = prev.durationMs
+                )
+            } else {
+                item
+            }
+        }
+        dao.upsertMediaItems(merged.map { it.toEntity() })
+        dao.upsertCategories(listOf(category.copy(itemCount = merged.size, isSelected = true).toEntity()))
+        return merged.size
+    }
+
     suspend fun resolvePlayableStream(
         item: MediaItem,
         forceRefresh: Boolean = false
@@ -287,7 +316,8 @@ class IptvRepository(context: Context) {
         }
         return ResolvedStream(
             url = item.streamUrlOrCmd.trim(),
-            headers = item.streamHeaders
+            headers = item.streamHeaders,
+            resolvedAtMs = System.currentTimeMillis()
         )
     }
 

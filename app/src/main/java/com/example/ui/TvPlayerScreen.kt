@@ -89,6 +89,7 @@ import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.AspectRatioFrameLayout
@@ -123,7 +124,8 @@ import java.util.Locale
 
 private enum class TrackPickerMode { NONE, AUDIO, SUBTITLES }
 
-private const val MAX_AUTO_RECONNECTS = 2
+private const val MAX_AUTO_RECONNECTS = 3
+private const val SEEK_DEBOUNCE_MS = 360L
 private const val DEFAULT_MEDIA_USER_AGENT =
     "Mozilla/5.0 (QtEmbedded; U; Linux; C) AppleWebKit/533.3 (KHTML, like Gecko) MAG200 stbapp ver: 2 rev: 250 Safari/533.3"
 
@@ -204,10 +206,12 @@ fun TvPlayerScreen(
     epgByChannelId: Map<String, List<EpgProgram>>,
     onZapChannel: (Int) -> Unit,
     onSwitchLiveChannel: (MediaItem) -> Unit,
-    onRefreshStream: () -> Unit,
+    onRefreshStream: (Long?) -> Unit,
     onToggleFavorite: (MediaItem) -> Unit,
     onSaveResumePosition: (String, Long, Long) -> Unit,
-    onExitPlayer: () -> Unit
+    onExitPlayer: () -> Unit,
+    initialSeekPositionMs: Long = item.resumePositionMs,
+    isStalkerSource: Boolean = false
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -225,15 +229,18 @@ fun TvPlayerScreen(
 
     var isPlaying by remember { mutableStateOf(true) }
     var isBuffering by remember { mutableStateOf(true) }
-    var playbackError by remember(item.id, resolvedStream?.url) { mutableStateOf<String?>(null) }
+    var playbackError by remember(item.id, resolvedStream?.url, resolvedStream?.resolvedAtMs) { mutableStateOf<String?>(null) }
     var reconnectAttempt by remember(item.id) { mutableIntStateOf(0) }
     var isAutoRecovering by remember(item.id) { mutableStateOf(false) }
     var recoveryJob by remember(item.id) { mutableStateOf<Job?>(null) }
+    var seekDebounceJob by remember(item.id) { mutableStateOf<Job?>(null) }
     var aspectMode by remember { mutableStateOf(AspectRatioMode.FIT) }
     var techInfo by remember(item.id) { mutableStateOf(StreamTechInfo()) }
     var audioTracks by remember(item.id) { mutableStateOf<List<TrackOption>>(emptyList()) }
     var subtitleTracks by remember(item.id) { mutableStateOf<List<TrackOption>>(emptyList()) }
-    var currentPosMs by remember(item.id) { mutableLongStateOf(item.resumePositionMs) }
+    var currentPosMs by remember(item.id) { mutableLongStateOf(initialSeekPositionMs.coerceAtLeast(0L)) }
+    var desiredSeekPositionMs by remember(item.id) { mutableLongStateOf(initialSeekPositionMs.coerceAtLeast(0L)) }
+    var pendingSeekTargetMs by remember(item.id) { mutableStateOf<Long?>(null) }
     var durationMs by remember(item.id) { mutableLongStateOf(item.durationMs) }
 
     val hasAnyInteractiveOverlay = showChannelOverlay || showSettingsBar || trackPickerMode != TrackPickerMode.NONE
@@ -280,15 +287,32 @@ fun TvPlayerScreen(
         }
     }
 
-    // Build Media3 ExoPlayer with DefaultHttpDataSource (allowCrossProtocolRedirects = true) / Proxy OkHttp
-    val exoPlayer = remember(resolvedStream?.url, resolvedStream?.headers) {
+    // Keep desiredSeekPositionMs synced whenever ViewModel updates target seek position
+    LaunchedEffect(initialSeekPositionMs) {
+        if (!isLive && initialSeekPositionMs > 0L && pendingSeekTargetMs == null) {
+            desiredSeekPositionMs = initialSeekPositionMs
+            currentPosMs = initialSeekPositionMs
+        }
+    }
+
+    // Build Media3 ExoPlayer with decoder fallback & fresh-token reload (`resolvedAtMs`)
+    val exoPlayer = remember(resolvedStream?.url, resolvedStream?.headers, resolvedStream?.resolvedAtMs) {
         val headers = resolvedStream?.headers.orEmpty()
         val dataSourceFactory = buildMedia3DataSourceFactory(headers)
+        val renderersFactory = DefaultRenderersFactory(context)
+            .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER)
+            .setEnableDecoderFallback(true)
         val loadControl = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(15_000, 50_000, 1_000, 2_200)
+            .setBufferDurationsMs(15_000, 60_000, 1_000, 2_200)
             .build()
 
-        ExoPlayer.Builder(context)
+        val startSeekPos = if (!isLive) {
+            desiredSeekPositionMs.takeIf { it > 2_000L } ?: initialSeekPositionMs.takeIf { it > 2_000L } ?: 0L
+        } else {
+            0L
+        }
+
+        ExoPlayer.Builder(context, renderersFactory)
             .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
             .setLoadControl(loadControl)
             .build()
@@ -296,12 +320,43 @@ fun TvPlayerScreen(
                 playWhenReady = true
                 if (!resolvedStream?.url.isNullOrBlank()) {
                     setMediaItem(buildMedia3MediaItem(resolvedStream!!.url))
-                    if (!isLive && item.resumePositionMs > 5_000L) {
-                        seekTo(item.resumePositionMs)
+                    if (startSeekPos > 2_000L) {
+                        seekTo(startSeekPos)
                     }
                     prepare()
                 }
             }
+    }
+
+    // Debounced seek helper: merges rapid D-Pad Right/Left presses into ONE clean HTTP Range seek
+    // so single-use Stalker play_tokens are not burned by 5 aborted seek requests in 1 second.
+    fun requestDebouncedSeek(deltaMs: Long) {
+        if (isLive) return
+        val basePos = pendingSeekTargetMs
+            ?: exoPlayer.currentPosition.takeIf { it > 0L }
+            ?: desiredSeekPositionMs
+        val maxPos = if (durationMs > 0L) (durationMs - 1_500L).coerceAtLeast(0L) else Long.MAX_VALUE
+        val target = (basePos + deltaMs).coerceIn(0L, maxPos)
+        pendingSeekTargetMs = target
+        desiredSeekPositionMs = target
+        currentPosMs = target
+        showOsdBanner = true
+        osdTriggerToken++
+
+        seekDebounceJob?.cancel()
+        seekDebounceJob = scope.launch {
+            delay(SEEK_DEBOUNCE_MS)
+            val commitTarget = pendingSeekTargetMs ?: target
+            pendingSeekTargetMs = null
+            desiredSeekPositionMs = commitTarget
+            if (exoPlayer.playbackState == Player.STATE_IDLE || playbackError != null) {
+                // Stream already failed or went idle: refresh Stalker token and jump straight to target
+                onRefreshStream(commitTarget)
+            } else {
+                exoPlayer.seekTo(commitTarget)
+                exoPlayer.playWhenReady = true
+            }
+        }
     }
 
     DisposableEffect(exoPlayer, item.id) {
@@ -317,6 +372,10 @@ fun TvPlayerScreen(
                     isAutoRecovering = false
                     playbackError = null
                     reconnectAttempt = 0
+                    val dur = exoPlayer.duration
+                    if (dur > 0L && dur != C.TIME_UNSET) {
+                        durationMs = dur
+                    }
                 }
             }
 
@@ -382,14 +441,42 @@ fun TvPlayerScreen(
             override fun onPlayerError(error: PlaybackException) {
                 isBuffering = false
                 playbackError = error.errorCodeName
+                val resumeAtMs = if (!isLive) {
+                    (pendingSeekTargetMs
+                        ?: desiredSeekPositionMs.takeIf { it > 2_000L }
+                        ?: exoPlayer.currentPosition.coerceAtLeast(0L))
+                } else {
+                    0L
+                }
+                if (!isLive && resumeAtMs > 0L) {
+                    desiredSeekPositionMs = resumeAtMs
+                }
+
                 if (reconnectAttempt < MAX_AUTO_RECONNECTS) {
                     val nextTry = reconnectAttempt + 1
                     reconnectAttempt = nextTry
                     isAutoRecovering = true
                     recoveryJob?.cancel()
                     recoveryJob = scope.launch {
-                        delay(if (nextTry == 1) 700L else 1200L)
-                        if (nextTry == 1) {
+                        val isHttpOrTokenError = error.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS ||
+                            error.errorCode == PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE ||
+                            error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED ||
+                            error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ||
+                            error.errorCode == PlaybackException.ERROR_CODE_IO_UNSPECIFIED
+
+                        // For Stalker portals (especially VOD seeking where one-time play_token expires)
+                        // or on retry attempt 2+, immediately request a brand-new `create_link` token
+                        // and resume cleanly at the exact seek/playback position.
+                        val shouldRefreshTokenImmediately =
+                            (isStalkerSource && (!isLive || isHttpOrTokenError)) ||
+                                (!isLive && isHttpOrTokenError) ||
+                                nextTry >= 2
+
+                        delay(if (nextTry == 1) 450L else 1_000L * nextTry)
+
+                        if (shouldRefreshTokenImmediately) {
+                            onRefreshStream(if (isLive) null else resumeAtMs)
+                        } else {
                             val currentUrl = resolvedStream?.url.orEmpty()
                             val altLiveUrl = when {
                                 isLive && currentUrl.endsWith(".ts", ignoreCase = true) ->
@@ -402,9 +489,10 @@ fun TvPlayerScreen(
                                 exoPlayer.setMediaItem(buildMedia3MediaItem(altLiveUrl))
                             }
                             exoPlayer.prepare()
+                            if (!isLive && resumeAtMs > 2_000L) {
+                                exoPlayer.seekTo(resumeAtMs)
+                            }
                             exoPlayer.playWhenReady = true
-                        } else {
-                            onRefreshStream()
                         }
                     }
                 } else {
@@ -416,9 +504,10 @@ fun TvPlayerScreen(
         exoPlayer.addListener(listener)
         onDispose {
             recoveryJob?.cancel()
+            seekDebounceJob?.cancel()
             if (!isLive) {
-                val pos = exoPlayer.currentPosition
-                val dur = exoPlayer.duration.coerceAtLeast(0L)
+                val pos = (pendingSeekTargetMs ?: exoPlayer.currentPosition).coerceAtLeast(desiredSeekPositionMs)
+                val dur = exoPlayer.duration.coerceAtLeast(durationMs).coerceAtLeast(0L)
                 if (pos > 5_000L) {
                     onSaveResumePosition(item.id, pos, dur)
                 }
@@ -434,12 +523,20 @@ fun TvPlayerScreen(
         var tick = 0
         while (true) {
             delay(1000L)
-            currentPosMs = exoPlayer.currentPosition.coerceAtLeast(0L)
+            if (pendingSeekTargetMs == null) {
+                val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
+                if (pos > 0L || playbackError == null) {
+                    currentPosMs = pos
+                    if (pos > 2_000L) {
+                        desiredSeekPositionMs = pos
+                    }
+                }
+            }
             val d = exoPlayer.duration
             if (d > 0L && d != C.TIME_UNSET) durationMs = d
             tick++
-            if (tick % 10 == 0 && currentPosMs > 5_000L) {
-                onSaveResumePosition(item.id, currentPosMs, durationMs)
+            if (tick % 10 == 0 && desiredSeekPositionMs > 5_000L) {
+                onSaveResumePosition(item.id, desiredSeekPositionMs, durationMs)
             }
         }
     }
@@ -520,23 +617,20 @@ fun TvPlayerScreen(
                         true
                     }
 
-                    AndroidKeyEvent.KEYCODE_DPAD_LEFT -> {
+                    AndroidKeyEvent.KEYCODE_DPAD_LEFT,
+                    AndroidKeyEvent.KEYCODE_MEDIA_REWIND -> {
                         if (!isLive) {
-                            exoPlayer.seekTo((exoPlayer.currentPosition - 15_000L).coerceAtLeast(0L))
-                            showOsdBanner = true
-                            osdTriggerToken++
+                            requestDebouncedSeek(-15_000L)
                         } else {
                             showChannelOverlay = true
                         }
                         true
                     }
 
-                    AndroidKeyEvent.KEYCODE_DPAD_RIGHT -> {
+                    AndroidKeyEvent.KEYCODE_DPAD_RIGHT,
+                    AndroidKeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> {
                         if (!isLive) {
-                            val maxPos = if (durationMs > 0L) durationMs else Long.MAX_VALUE
-                            exoPlayer.seekTo((exoPlayer.currentPosition + 15_000L).coerceAtMost(maxPos))
-                            showOsdBanner = true
-                            osdTriggerToken++
+                            requestDebouncedSeek(+15_000L)
                         } else {
                             showSettingsBar = true
                             showOsdBanner = true
@@ -611,8 +705,16 @@ fun TvPlayerScreen(
                     }
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         val statusText = when {
-                            isResolvingStream -> "Connecting to stream..."
-                            isAutoRecovering -> "Recovering stream ($reconnectAttempt/$MAX_AUTO_RECONNECTS)..."
+                            isResolvingStream -> if (!isLive && desiredSeekPositionMs > 5_000L) {
+                                "Refreshing stream token & resuming at ${formatDurationMs(desiredSeekPositionMs)}..."
+                            } else {
+                                "Connecting to stream..."
+                            }
+                            isAutoRecovering -> if (!isLive && desiredSeekPositionMs > 5_000L) {
+                                "Refreshing token ($reconnectAttempt/$MAX_AUTO_RECONNECTS) • ${formatDurationMs(desiredSeekPositionMs)}"
+                            } else {
+                                "Recovering stream ($reconnectAttempt/$MAX_AUTO_RECONNECTS)..."
+                            }
                             resolveError != null -> "Stream unavailable ($resolveError)"
                             playbackError != null -> "Stream unavailable ($playbackError)"
                             else -> "Buffering..."
@@ -795,20 +897,29 @@ fun TvPlayerScreen(
                                 )
                             }
                         } else {
+                            val displayedPos = pendingSeekTargetMs ?: currentPosMs
                             val progress = if (durationMs > 0L) {
-                                (currentPosMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
+                                (displayedPos.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
                             } else 0f
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween
                             ) {
-                                Text(formatDurationMs(currentPosMs), style = MaterialTheme.typography.labelMedium, color = BroadcastCyan)
+                                Text(
+                                    text = if (pendingSeekTargetMs != null) {
+                                        "${formatDurationMs(displayedPos)}  (Seeking...)"
+                                    } else {
+                                        formatDurationMs(displayedPos)
+                                    },
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = if (pendingSeekTargetMs != null) SignalAmber else BroadcastCyan
+                                )
                                 Text(formatDurationMs(durationMs), style = MaterialTheme.typography.labelMedium, color = TextMuted)
                             }
                             Spacer(Modifier.height(4.dp))
                             LinearProgressIndicator(
                                 progress = { progress },
-                                color = BroadcastCyan,
+                                color = if (pendingSeekTargetMs != null) SignalAmber else BroadcastCyan,
                                 trackColor = ElevatedSlate,
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -854,13 +965,13 @@ fun TvPlayerScreen(
                             TvActionButton(
                                 text = "-15s",
                                 icon = Icons.Default.FastRewind,
-                                onClick = { exoPlayer.seekTo((exoPlayer.currentPosition - 15_000L).coerceAtLeast(0L)) },
+                                onClick = { requestDebouncedSeek(-15_000L) },
                                 testTag = "player_rewind_button"
                             )
                             TvActionButton(
                                 text = "+15s",
                                 icon = Icons.Default.FastForward,
-                                onClick = { exoPlayer.seekTo(exoPlayer.currentPosition + 15_000L) },
+                                onClick = { requestDebouncedSeek(+15_000L) },
                                 testTag = "player_forward_button"
                             )
                         }
@@ -894,7 +1005,10 @@ fun TvPlayerScreen(
                         TvActionButton(
                             text = "Reconnect",
                             icon = Icons.Default.Refresh,
-                            onClick = { onRefreshStream() },
+                            onClick = {
+                                val pos = if (isLive) null else (pendingSeekTargetMs ?: desiredSeekPositionMs.takeIf { it > 2_000L } ?: currentPosMs)
+                                onRefreshStream(pos)
+                            },
                             testTag = "player_reconnect_button"
                         )
                         TvActionButton(

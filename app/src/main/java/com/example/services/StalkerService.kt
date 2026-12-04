@@ -9,6 +9,12 @@ import com.example.models.ResolvedStream
 import com.example.models.SeasonGroup
 import com.example.routing.RoutingManager
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Request
@@ -19,6 +25,7 @@ import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.TimeZone
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicReference
 
 class StalkerService {
 
@@ -32,13 +39,15 @@ class StalkerService {
             "Mozilla/5.0 (QtEmbedded; U; Linux; C) AppleWebKit/533.3 (KHTML, like Gecko) MAG200 stbapp ver: 4 rev: 2721 Mobile Safari/533.3" to "Model: MAG254; Link: Ethernet"
         )
 
-        private const val MAX_PAGES_PER_CATEGORY = 8
+        private const val MAX_PAGES_PER_CATEGORY = 25
+        private const val MAX_PAGES_ON_DEMAND = 60
+        private const val CATEGORY_IMPORT_CONCURRENCY = 4
         private const val FALLBACK_PROBE_PAGES = 3
         private const val FAST_CONNECT_TIMEOUT_SEC = 8L
         private const val FAST_READ_TIMEOUT_SEC = 12L
         private const val LIST_CONNECT_TIMEOUT_SEC = 12L
         private const val LIST_READ_TIMEOUT_SEC = 25L
-        private const val SESSION_TTL_MS = 30 * 60_000L
+        private const val SESSION_TTL_MS = 25 * 60_000L
     }
 
     private data class StalkerSession(
@@ -365,6 +374,58 @@ class StalkerService {
     }
 
     /**
+     * Resilient Stalker request wrapper used during multi-category imports & stream resolution:
+     * - Automatically retries transient network timeouts and HTTP 429 rate limits with backoff.
+     * - Automatically performs a fresh handshake & re-auth when the portal returns
+     *   `Authorization failed.` or HTTP 401/403 mid-import so remaining categories never fail silently.
+     */
+    private suspend fun executeSessionRequestResilient(
+        source: PlaylistSource,
+        sessionRef: AtomicReference<StalkerSession>,
+        params: Map<String, String>,
+        readTimeoutSec: Long = LIST_READ_TIMEOUT_SEC
+    ): String? {
+        var didReauth = false
+        for (attempt in 0..2) {
+            val activeSession = sessionRef.get()
+            val result = runCatching {
+                executeSessionRequest(
+                    session = activeSession,
+                    params = params,
+                    source = source,
+                    readTimeoutSec = readTimeoutSec
+                )
+            }
+            val body = result.getOrNull()
+            if (body != null && !body.contains("Authorization failed", ignoreCase = true)) {
+                return body
+            }
+
+            val errMsg = result.exceptionOrNull()?.message.orEmpty()
+            val needsReauth = body?.contains("Authorization failed", ignoreCase = true) == true ||
+                errMsg.contains("HTTP 401") ||
+                errMsg.contains("HTTP 403")
+            val isRateLimited = errMsg.contains("HTTP 429")
+
+            if (needsReauth && !didReauth) {
+                didReauth = true
+                sessionCache.remove(buildSessionCacheKey(source))
+                val refreshed = runCatching { ensureSession(source, forceRefresh = true) }.getOrNull()
+                if (refreshed != null) {
+                    sessionRef.set(refreshed)
+                    continue
+                }
+            }
+
+            if (attempt < 2) {
+                val backoffMs = if (isRateLimited) 900L * (attempt + 1) else 450L * (attempt + 1)
+                delay(backoffMs)
+            }
+        }
+        return null
+    }
+
+    /**
      * Discovers any redirected portal host/path (for short/vanity Stalker URLs that 301/302 redirect).
      */
     private fun probeRedirectedBase(source: PlaylistSource): String? {
@@ -581,21 +642,28 @@ class StalkerService {
             val explicitMsg = jsObj?.optCleanString("msg").orEmpty()
                 .ifBlank { jsObj?.optCleanString("message").orEmpty() }
                 .ifBlank { json.optCleanString("msg") }
+            val blockMsg = jsObj?.optCleanString("block_msg").orEmpty()
+                .replace(Regex("<[^>]+>"), " ")
+                .replace(Regex("\\s+"), " ")
+                .trim()
+            val combinedMsg = listOf(explicitMsg, blockMsg).filter { it.isNotBlank() }.distinct().joinToString(" — ")
             val blockedFlag = jsObj?.opt("blocked")?.toString()?.trim()?.lowercase(Locale.US)
             val statusStr = jsObj?.optCleanString("status").orEmpty().lowercase(Locale.US)
 
             if (blockedFlag == "1" || blockedFlag == "true" ||
                 statusStr == "blocked" || statusStr == "expired" || statusStr == "disabled"
             ) {
-                profileError = explicitMsg.ifBlank {
+                profileError = combinedMsg.ifBlank {
                     "Portal reported account status '${statusStr.ifBlank { "blocked" }}' for MAC $normalizedMac."
                 }
-            } else if (explicitMsg.contains("blocked", ignoreCase = true) ||
-                explicitMsg.contains("expired", ignoreCase = true) ||
-                explicitMsg.contains("not found", ignoreCase = true) ||
-                explicitMsg.contains("denied", ignoreCase = true)
+            } else if (combinedMsg.contains("blocked", ignoreCase = true) ||
+                combinedMsg.contains("expired", ignoreCase = true) ||
+                combinedMsg.contains("not found", ignoreCase = true) ||
+                combinedMsg.contains("denied", ignoreCase = true) ||
+                combinedMsg.contains("conflict", ignoreCase = true) ||
+                combinedMsg.contains("mismatch", ignoreCase = true)
             ) {
-                profileError = explicitMsg
+                profileError = combinedMsg
             }
 
             return handshakeSession.copy(
@@ -1039,120 +1107,45 @@ class StalkerService {
     }
 
     /**
-     * Step 2 Selective Import: Strictly downloads items ONLY for checked categories.
-     * Passes `sortby=added` for VOD and Web Series so newly uploaded server releases are
-     * fetched and sorted at the very top (descending by `added` timestamp / numeric ID).
+     * Step 2 Selective Import: Downloads items for all checked categories with bounded parallelism,
+     * automatic token refresh on mid-import auth expiry, multi-dialect Stalker query fallbacks
+     * (`category` + `movie_id=0`, bare `category`, `genre`, and hybrid `vod` for series), and
+     * per-category VOD/Series IDs so movies appearing in multiple categories are never erased.
      */
     suspend fun fetchItemsForCategories(
         source: PlaylistSource,
         selectedCategories: List<ContentCategory>
     ): List<MediaItem> = withContext(Dispatchers.IO) {
         if (selectedCategories.isEmpty()) return@withContext emptyList()
-        val session = ensureSession(source)
-        val imported = mutableListOf<MediaItem>()
-        var allLiveChannelsCache: List<JSONObject>? = null
+        val sessionRef = AtomicReference(ensureSession(source))
+        val semaphore = Semaphore(CATEGORY_IMPORT_CONCURRENCY)
+        val allLiveChannelsCache = AtomicReference<List<JSONObject>?>(null)
 
-        for (category in selectedCategories) {
-            val rawCatId = category.id.substringAfter('_', category.id)
-            val isWildcard = rawCatId == "*" || rawCatId.equals("all", ignoreCase = true)
-            val stalkerType = when (category.type) {
-                ContentType.LIVE -> "itv"
-                ContentType.VOD -> "vod"
-                ContentType.SERIES -> "series"
-            }
-            val filterParamKey = if (category.type == ContentType.LIVE) "genre" else "category"
-            val sortParam = if (category.type == ContentType.LIVE) "number" else "added"
-
-            val categoryItems = mutableListOf<MediaItem>()
-            var page = 1
-            var totalExpected = Int.MAX_VALUE
-            var fetchedForCategory = 0
-
-            while (page <= MAX_PAGES_PER_CATEGORY && fetchedForCategory < totalExpected) {
-                val baseParams = buildMap {
-                    put("type", stalkerType)
-                    put("action", "get_ordered_list")
-                    put(filterParamKey, if (isWildcard) "*" else rawCatId)
-                    put("sortby", sortParam)
-                    put("p", page.toString())
-                }
-
-                var raw = runCatching {
-                    executeSessionRequest(session = session, params = baseParams, source = source)
-                }.getOrNull()
-
-                var pageObjects = raw?.let { extractStalkerItemObjects(it) }.orEmpty()
-
-                // Some Stalker portals return empty when `sortby=added` is passed for VOD/Series:
-                // retry page 1 without `sortby` while still sorting newest-first locally.
-                if (page == 1 && pageObjects.isEmpty() && category.type != ContentType.LIVE) {
-                    val retryParams = buildMap {
-                        put("type", stalkerType)
-                        put("action", "get_ordered_list")
-                        if (!isWildcard) put(filterParamKey, rawCatId)
-                        put("p", "1")
-                    }
-                    raw = runCatching {
-                        executeSessionRequest(session = session, params = retryParams, source = source)
-                    }.getOrNull()
-                    pageObjects = raw?.let { extractStalkerItemObjects(it) }.orEmpty()
-                }
-
-                if (pageObjects.isEmpty()) break
-
-                val jsObj = raw?.let { parseJsonSafely(it)?.optJSONObject("js") }
-                val totalItems = jsObj?.optInt("total_items", 0) ?: 0
-                if (totalItems > 0) totalExpected = totalItems
-
-                for (obj in pageObjects) {
-                    val item = parseMediaItem(obj, source, session, category)
-                    if (item != null) {
-                        categoryItems += item
-                    }
-                }
-
-                fetchedForCategory += pageObjects.size
-                val maxPageItems = jsObj?.optInt("max_page_items", 14)?.coerceAtLeast(1) ?: 14
-                if (pageObjects.size < maxPageItems) break
-                page++
-            }
-
-            // Fallback 1: Step-1 stream-fallback buffer
-            if (categoryItems.isEmpty()) {
-                val buffered = fallbackItemBuffer["${source.id}:${category.type.name}"].orEmpty()
-                val matched = if (isWildcard) buffered else buffered.filter { it.categoryId == category.id }
-                if (matched.isNotEmpty()) {
-                    categoryItems += matched
-                }
-            }
-
-            // Fallback 2 (Live TV cold-restart fallback): fetch `get_all_channels` and filter locally
-            if (categoryItems.isEmpty() && category.type == ContentType.LIVE) {
-                val allLiveObjs = allLiveChannelsCache ?: run {
-                    val allRaw = runCatching {
-                        executeSessionRequest(
-                            session = session,
-                            params = mapOf("type" to "itv", "action" to "get_all_channels"),
-                            source = source
-                        )
-                    }.getOrNull()
-                    val parsed = allRaw?.let { extractStalkerItemObjects(it) }.orEmpty()
-                    allLiveChannelsCache = parsed
-                    parsed
-                }
-                for (obj in allLiveObjs) {
-                    val objGenreId = obj.optCleanString("tv_genre_id")
-                        .ifBlank { obj.optCleanString("genre_id") }
-                        .ifBlank { obj.optCleanString("category_id") }
-                    if (isWildcard || objGenreId == rawCatId) {
-                        parseMediaItem(obj, source, session, category)?.let { categoryItems += it }
-                    }
-                }
-            }
-
-            imported += categoryItems
+        // Adaptive page depth: load deeper when fewer categories are selected, while still
+        // loading generously (up to 25 pages ≈ 350 items/category) across large multi-category imports.
+        val maxPages = when {
+            selectedCategories.size <= 5 -> MAX_PAGES_ON_DEMAND
+            selectedCategories.size <= 15 -> 35
+            else -> MAX_PAGES_PER_CATEGORY
         }
 
+        val perCategoryLists = coroutineScope {
+            selectedCategories.map { category ->
+                async {
+                    semaphore.withPermit {
+                        fetchSingleCategoryInternal(
+                            source = source,
+                            sessionRef = sessionRef,
+                            category = category,
+                            maxPages = maxPages,
+                            allLiveChannelsCache = allLiveChannelsCache
+                        )
+                    }
+                }
+            }.awaitAll()
+        }
+
+        val imported = perCategoryLists.flatten()
         val deduped = imported.distinctBy { "${it.type.name}:${it.id}" }
         val liveItems = deduped.filter { it.type == ContentType.LIVE }
             .sortedWith(compareBy<MediaItem> { if (it.channelNumber > 0) it.channelNumber else Int.MAX_VALUE }.thenBy { it.title })
@@ -1164,6 +1157,221 @@ class StalkerService {
         liveItems + vodAndSeries
     }
 
+    /**
+     * On-demand deep sync for a single Stalker category (e.g. when user opens a Movie or Series
+     * category and wants all pages loaded from the portal).
+     */
+    suspend fun fetchCategoryItems(
+        source: PlaylistSource,
+        category: ContentCategory,
+        maxPages: Int = MAX_PAGES_ON_DEMAND
+    ): List<MediaItem> = withContext(Dispatchers.IO) {
+        val sessionRef = AtomicReference(ensureSession(source))
+        val items = fetchSingleCategoryInternal(
+            source = source,
+            sessionRef = sessionRef,
+            category = category,
+            maxPages = maxPages,
+            allLiveChannelsCache = AtomicReference(null)
+        )
+        if (category.type == ContentType.LIVE) {
+            items.distinctBy { it.id }
+                .sortedWith(compareBy<MediaItem> { if (it.channelNumber > 0) it.channelNumber else Int.MAX_VALUE }.thenBy { it.title })
+        } else {
+            items.distinctBy { it.id }
+                .sortedWith(
+                    compareByDescending<MediaItem> { it.addedAt }
+                        .thenByDescending { extractNumericId(it.id) }
+                )
+        }
+    }
+
+    private fun buildCategoryQueryDialects(
+        category: ContentCategory,
+        rawCatId: String,
+        isWildcard: Boolean
+    ): List<Map<String, String>> {
+        val catVal = if (isWildcard) "*" else rawCatId
+        return when (category.type) {
+            ContentType.LIVE -> listOf(
+                mapOf("type" to "itv", "action" to "get_ordered_list", "genre" to catVal, "sortby" to "number"),
+                mapOf("type" to "itv", "action" to "get_ordered_list", "genre" to catVal),
+                mapOf("type" to "itv", "action" to "get_ordered_list", "category" to catVal)
+            )
+            ContentType.VOD -> listOf(
+                mapOf(
+                    "type" to "vod",
+                    "action" to "get_ordered_list",
+                    "category" to catVal,
+                    "movie_id" to "0",
+                    "season_id" to "0",
+                    "episode_id" to "0",
+                    "sortby" to "added"
+                ),
+                mapOf("type" to "vod", "action" to "get_ordered_list", "category" to catVal, "sortby" to "added"),
+                mapOf(
+                    "type" to "vod",
+                    "action" to "get_ordered_list",
+                    "category" to catVal,
+                    "movie_id" to "0",
+                    "season_id" to "0",
+                    "episode_id" to "0"
+                ),
+                mapOf("type" to "vod", "action" to "get_ordered_list", "category" to catVal),
+                mapOf("type" to "vod", "action" to "get_ordered_list", "genre" to catVal, "sortby" to "added"),
+                mapOf("type" to "vod", "action" to "get_ordered_list", "genre" to catVal)
+            )
+            ContentType.SERIES -> listOf(
+                mapOf(
+                    "type" to "series",
+                    "action" to "get_ordered_list",
+                    "category" to catVal,
+                    "movie_id" to "0",
+                    "season_id" to "0",
+                    "episode_id" to "0",
+                    "sortby" to "added"
+                ),
+                mapOf("type" to "series", "action" to "get_ordered_list", "category" to catVal, "sortby" to "added"),
+                mapOf("type" to "series", "action" to "get_ordered_list", "category" to catVal),
+                mapOf("type" to "series", "action" to "get_ordered_list", "genre" to catVal),
+                // Hybrid Stalker portals that host series inside `type=vod`
+                mapOf(
+                    "type" to "vod",
+                    "action" to "get_ordered_list",
+                    "category" to catVal,
+                    "movie_id" to "0",
+                    "season_id" to "0",
+                    "episode_id" to "0",
+                    "sortby" to "added"
+                ),
+                mapOf("type" to "vod", "action" to "get_ordered_list", "category" to catVal)
+            )
+        }
+    }
+
+    private suspend fun fetchSingleCategoryInternal(
+        source: PlaylistSource,
+        sessionRef: AtomicReference<StalkerSession>,
+        category: ContentCategory,
+        maxPages: Int,
+        allLiveChannelsCache: AtomicReference<List<JSONObject>?>
+    ): List<MediaItem> {
+        val rawCatId = category.id.substringAfter('_', category.id)
+        val isWildcard = rawCatId == "*" || rawCatId.equals("all", ignoreCase = true)
+        val dialects = buildCategoryQueryDialects(category, rawCatId, isWildcard)
+
+        val categoryItems = mutableListOf<MediaItem>()
+        val seenRawIds = mutableSetOf<String>()
+        var winningDialect: Map<String, String>? = null
+        var firstPageRaw: String? = null
+        var firstPageObjects: List<JSONObject> = emptyList()
+
+        // Page 1: probe Stalker dialects until one returns items
+        for (dialect in dialects) {
+            val raw = executeSessionRequestResilient(
+                source = source,
+                sessionRef = sessionRef,
+                params = dialect + ("p" to "1")
+            ) ?: continue
+            val objs = extractStalkerItemObjects(raw)
+            if (objs.isNotEmpty()) {
+                winningDialect = dialect
+                firstPageRaw = raw
+                firstPageObjects = objs
+                break
+            }
+        }
+
+        if (winningDialect != null && firstPageObjects.isNotEmpty()) {
+            val firstJsObj = firstPageRaw?.let { parseJsonSafely(it)?.optJSONObject("js") }
+            val totalItems = firstJsObj?.optInt("total_items", 0) ?: 0
+            var totalExpected = if (totalItems > 0) totalItems else Int.MAX_VALUE
+            var maxPageItems = firstJsObj?.optInt("max_page_items", firstPageObjects.size)?.coerceAtLeast(1)
+                ?: firstPageObjects.size.coerceAtLeast(1)
+
+            fun appendObjects(objs: List<JSONObject>): Int {
+                var addedCount = 0
+                val currentSession = sessionRef.get()
+                for (obj in objs) {
+                    val item = parseMediaItem(obj, source, currentSession, category) ?: continue
+                    val rawKey = item.epgChannelId.ifBlank { item.id }
+                    if (seenRawIds.add(rawKey)) {
+                        categoryItems += item
+                        addedCount++
+                    }
+                }
+                return addedCount
+            }
+
+            appendObjects(firstPageObjects)
+            var fetchedRawCount = firstPageObjects.size
+            var page = 2
+
+            while (page <= maxPages && fetchedRawCount < totalExpected) {
+                // Stop early if portal has no total_items and returned fewer than a full page
+                if (totalItems <= 0 && firstPageObjects.size < maxPageItems && page == 2) break
+
+                val raw = executeSessionRequestResilient(
+                    source = source,
+                    sessionRef = sessionRef,
+                    params = winningDialect + ("p" to page.toString())
+                ) ?: break
+
+                val pageObjects = extractStalkerItemObjects(raw)
+                if (pageObjects.isEmpty()) break
+
+                val jsObj = parseJsonSafely(raw)?.optJSONObject("js")
+                val reportedTotal = jsObj?.optInt("total_items", 0) ?: 0
+                if (reportedTotal > 0) totalExpected = reportedTotal
+                val reportedMax = jsObj?.optInt("max_page_items", maxPageItems)?.coerceAtLeast(1) ?: maxPageItems
+                maxPageItems = reportedMax
+
+                val newlyAdded = appendObjects(pageObjects)
+                fetchedRawCount += pageObjects.size
+
+                // Break if portal loops page 1 on out-of-range page numbers (0 new items)
+                if (newlyAdded == 0) break
+                if (reportedTotal > 0 && fetchedRawCount >= reportedTotal) break
+                if (reportedTotal <= 0 && pageObjects.size < maxPageItems) break
+                page++
+            }
+        }
+
+        // Fallback 1: Step-1 stream-fallback buffer
+        if (categoryItems.isEmpty()) {
+            val buffered = fallbackItemBuffer["${source.id}:${category.type.name}"].orEmpty()
+            val matched = if (isWildcard) buffered else buffered.filter { it.categoryId == category.id }
+            if (matched.isNotEmpty()) {
+                categoryItems += matched
+            }
+        }
+
+        // Fallback 2 (Live TV): fetch `get_all_channels` and filter locally
+        if (categoryItems.isEmpty() && category.type == ContentType.LIVE) {
+            val allLiveObjs = allLiveChannelsCache.get() ?: run {
+                val allRaw = executeSessionRequestResilient(
+                    source = source,
+                    sessionRef = sessionRef,
+                    params = mapOf("type" to "itv", "action" to "get_all_channels")
+                )
+                val parsed = allRaw?.let { extractStalkerItemObjects(it) }.orEmpty()
+                allLiveChannelsCache.compareAndSet(null, parsed)
+                allLiveChannelsCache.get() ?: parsed
+            }
+            val currentSession = sessionRef.get()
+            for (obj in allLiveObjs) {
+                val objGenreId = obj.optCleanString("tv_genre_id")
+                    .ifBlank { obj.optCleanString("genre_id") }
+                    .ifBlank { obj.optCleanString("category_id") }
+                if (isWildcard || objGenreId == rawCatId) {
+                    parseMediaItem(obj, source, currentSession, category)?.let { categoryItems += it }
+                }
+            }
+        }
+
+        return categoryItems
+    }
+
     private fun parseMediaItem(
         obj: JSONObject,
         source: PlaylistSource,
@@ -1171,7 +1379,11 @@ class StalkerService {
         category: ContentCategory
     ): MediaItem? {
         val rawId = obj.optCleanString("id")
-        val name = obj.optCleanString("name").ifBlank { obj.optCleanString("o_name") }
+            .ifBlank { obj.optCleanString("video_id") }
+            .ifBlank { obj.optCleanString("movie_id") }
+        val name = obj.optCleanString("name")
+            .ifBlank { obj.optCleanString("o_name") }
+            .ifBlank { obj.optCleanString("title") }
         if (rawId.isBlank() || name.isBlank()) return null
 
         val cmd = obj.optCleanString("cmd").ifBlank {
@@ -1211,8 +1423,16 @@ class StalkerService {
         val numericId = rawId.filter(Char::isDigit).toLongOrNull() ?: 0L
         val addedAt = parseStalkerTimestampMs(addedRaw).takeIf { it > 0L } ?: numericId
 
+        // Keep VOD & Series IDs scoped to their category so movies/series listed in multiple
+        // Stalker categories (e.g. "New Releases" + "Hindi" + "Action") are preserved in EVERY category.
+        val itemId = when (category.type) {
+            ContentType.LIVE -> "${source.id}_live_$rawId"
+            ContentType.VOD,
+            ContentType.SERIES -> "${source.id}_${category.type.name.lowercase()}_${category.id}_$rawId"
+        }
+
         return MediaItem(
-            id = "${source.id}_${category.type.name.lowercase()}_$rawId",
+            id = itemId,
             sourceId = source.id,
             title = name,
             streamUrlOrCmd = cmd,
@@ -1240,27 +1460,46 @@ class StalkerService {
 
     /**
      * Fetches Seasons & Episodes for a Stalker Web Series on demand.
+     * Supports both `type=series` and hybrid Ministra `type=vod` series layouts.
      */
     suspend fun fetchSeriesSeasons(
         source: PlaylistSource,
         seriesItem: MediaItem
     ): List<SeasonGroup> = withContext(Dispatchers.IO) {
-        val session = ensureSession(source)
+        val sessionRef = AtomicReference(ensureSession(source))
         val rawSeriesId = seriesItem.seriesId.ifBlank {
-            seriesItem.id.substringAfterLast('_')
+            seriesItem.epgChannelId.ifBlank { seriesItem.id.substringAfterLast('_') }
         }
 
-        val seasonsRaw = executeSessionRequest(
-            session = session,
+        var activeStalkerType = "series"
+        var seasonsRaw = executeSessionRequestResilient(
+            source = source,
+            sessionRef = sessionRef,
             params = mapOf(
                 "type" to "series",
                 "action" to "get_ordered_list",
                 "movie_id" to rawSeriesId,
                 "p" to "1"
-            ),
-            source = source
+            )
         )
-        val seasonsData = extractStalkerItemObjects(seasonsRaw)
+        var seasonsData = seasonsRaw?.let { extractStalkerItemObjects(it) }.orEmpty()
+
+        // Hybrid Stalker fallback: some portals serve series seasons under `type=vod`
+        if (seasonsData.isEmpty()) {
+            activeStalkerType = "vod"
+            seasonsRaw = executeSessionRequestResilient(
+                source = source,
+                sessionRef = sessionRef,
+                params = mapOf(
+                    "type" to "vod",
+                    "action" to "get_ordered_list",
+                    "movie_id" to rawSeriesId,
+                    "p" to "1"
+                )
+            )
+            seasonsData = seasonsRaw?.let { extractStalkerItemObjects(it) }.orEmpty()
+        }
+
         if (seasonsData.isEmpty()) return@withContext emptyList()
         val groups = mutableListOf<SeasonGroup>()
 
@@ -1269,23 +1508,22 @@ class StalkerService {
             val seasonName = seasonObj.optCleanString("name").ifBlank { "Season ${i + 1}" }
             val seasonNum = Regex("\\d+").find(seasonName)?.value?.toIntOrNull() ?: (i + 1)
 
-            val episodesRaw = runCatching {
-                executeSessionRequest(
-                    session = session,
-                    params = mapOf(
-                        "type" to "series",
-                        "action" to "get_ordered_list",
-                        "movie_id" to rawSeriesId,
-                        "season_id" to seasonId,
-                        "p" to "1"
-                    ),
-                    source = source
+            val episodesRaw = executeSessionRequestResilient(
+                source = source,
+                sessionRef = sessionRef,
+                params = mapOf(
+                    "type" to activeStalkerType,
+                    "action" to "get_ordered_list",
+                    "movie_id" to rawSeriesId,
+                    "season_id" to seasonId,
+                    "p" to "1"
                 )
-            }.getOrNull()
+            )
 
             val episodesList = mutableListOf<MediaItem>()
             val episodesObjects = episodesRaw?.let { extractStalkerItemObjects(it) }.orEmpty()
             val seriesCmd = seasonObj.optCleanString("cmd").ifBlank { seriesItem.streamUrlOrCmd }
+            val session = sessionRef.get()
             val headers = buildStalkerHeaders(
                 source = source,
                 token = session.token,
@@ -1313,6 +1551,7 @@ class StalkerService {
                         rating = seriesItem.rating,
                         plot = epObj.optCleanString("description").ifBlank { seriesItem.plot },
                         year = seriesItem.year,
+                        epgChannelId = epId,
                         seriesId = rawSeriesId,
                         seasonNumber = seasonNum,
                         episodeNumber = epNum,
@@ -1337,6 +1576,7 @@ class StalkerService {
                             rating = seriesItem.rating,
                             plot = seriesItem.plot,
                             year = seriesItem.year,
+                            epgChannelId = rawSeriesId,
                             seriesId = rawSeriesId,
                             seasonNumber = seasonNum,
                             episodeNumber = epNum,
@@ -1361,9 +1601,11 @@ class StalkerService {
 
     /**
      * Dynamically resolves a playable stream URL via Stalker `create_link`.
-     * Handles `js.url`, `js.cmd`, `js.stream_url`, top-level `url`/`cmd`, raw `js` strings,
-     * `localhost`/`127.0.0.1` host rewriting, relative portal paths, and command prefixes.
-     * Reuses cached token for instant zapping and re-handshakes once if token expired.
+     * - Supports 2-step Ministra v5.6 VOD file lookup (`get_ordered_list&movie_id=<id>` -> file `cmd` -> `create_link`).
+     * - Handles `js.url`, `js.cmd`, `js.stream_url`, top-level `url`/`cmd`, raw `js` strings,
+     *   `localhost`/`127.0.0.1` host rewriting, relative portal paths, and command prefixes.
+     * - Re-handshakes cleanly whenever `forceSessionRefresh = true` (e.g. after a seek/token expiry)
+     *   or when the cached token is rejected, returning a fresh `play_token` URL + unique timestamp nonce.
      */
     suspend fun resolveStreamLink(
         source: PlaylistSource,
@@ -1379,17 +1621,22 @@ class StalkerService {
         } else {
             ""
         }
-        val cleanCmdForApi = rawCmd.substringBefore("||episode=")
+        val cleanCmdForApi = rawCmd.substringBefore("||episode=").trim()
 
         val stalkerType = when (item.type) {
             ContentType.LIVE -> "itv"
             ContentType.VOD, ContentType.SERIES -> "vod"
         }
 
-        val params = buildMap {
-            put("type", stalkerType)
+        if (forceSessionRefresh) {
+            sessionCache.remove(buildSessionCacheKey(source))
+        }
+        var session = ensureSession(source, forceRefresh = forceSessionRefresh)
+
+        fun buildCreateLinkParams(cmdValue: String, apiType: String = stalkerType): Map<String, String> = buildMap {
+            put("type", apiType)
             put("action", "create_link")
-            put("cmd", cleanCmdForApi)
+            put("cmd", cmdValue)
             put("forced_storage", "undefined")
             put("disable_ad", "0")
             put("download", "0")
@@ -1398,23 +1645,92 @@ class StalkerService {
             }
         }
 
-        var session = ensureSession(source, forceRefresh = forceSessionRefresh)
-        var resolvedUrl = executeCreateLink(session, params, source)
+        // Helper: 2-step Ministra v5.6 VOD file cmd resolution (`get_ordered_list&movie_id=<id>`)
+        fun resolveTwoStepVodFileCmd(activeSession: StalkerSession): String? {
+            if (item.type != ContentType.VOD) return null
+            val rawMovieId = item.epgChannelId.ifBlank { item.id.substringAfterLast('_') }
+            if (rawMovieId.isBlank()) return null
+            val filesRaw = runCatching {
+                executeSessionRequest(
+                    session = activeSession,
+                    params = mapOf(
+                        "type" to "vod",
+                        "action" to "get_ordered_list",
+                        "movie_id" to rawMovieId,
+                        "p" to "1"
+                    ),
+                    source = source,
+                    readTimeoutSec = FAST_READ_TIMEOUT_SEC
+                )
+            }.getOrNull() ?: return null
+            val fileObjs = extractStalkerItemObjects(filesRaw)
+            val firstFile = fileObjs.firstOrNull() ?: return null
+            val fileCmd = firstFile.optCleanString("cmd")
+            if (fileCmd.isNotBlank()) return fileCmd
+            val fileId = firstFile.optCleanString("id")
+            return if (fileId.isNotBlank()) "/media/file_$fileId.mpg" else null
+        }
 
-        // If cached token expired or was rejected, refresh handshake ONCE and retry create_link
-        if (resolvedUrl.isBlank() && !forceSessionRefresh) {
+        fun looksPlayableHttp(url: String): Boolean {
+            return url.startsWith("http://", ignoreCase = true) ||
+                url.startsWith("https://", ignoreCase = true) ||
+                url.startsWith("rtsp://", ignoreCase = true) ||
+                url.startsWith("rtmp://", ignoreCase = true)
+        }
+
+        // For VOD: if cmd is blank or looks like a Ministra container (e.g. base64 JSON `eyJ...`),
+        // try 2-step file lookup first, otherwise try direct create_link first and fallback to 2-step.
+        val isContainerCmd = item.type == ContentType.VOD &&
+            (cleanCmdForApi.isBlank() || cleanCmdForApi.startsWith("eyJ"))
+
+        var resolvedUrl = ""
+        if (!isContainerCmd && cleanCmdForApi.isNotBlank()) {
+            resolvedUrl = executeCreateLink(session, buildCreateLinkParams(cleanCmdForApi), source)
+        }
+
+        // 2-step Ministra VOD file lookup if direct create_link failed or cmd was a container
+        if (!looksPlayableHttp(resolvedUrl) && item.type == ContentType.VOD) {
+            val fileCmd = resolveTwoStepVodFileCmd(session)
+            if (!fileCmd.isNullOrBlank() && fileCmd != cleanCmdForApi) {
+                val step2Url = executeCreateLink(session, buildCreateLinkParams(fileCmd), source)
+                if (looksPlayableHttp(step2Url)) {
+                    resolvedUrl = step2Url
+                }
+            }
+        }
+
+        // If cached token expired or was rejected, refresh handshake ONCE and retry create_link (+ 2-step for VOD)
+        if (!looksPlayableHttp(resolvedUrl) && !forceSessionRefresh) {
             sessionCache.remove(buildSessionCacheKey(source))
             session = ensureSession(source, forceRefresh = true)
-            resolvedUrl = executeCreateLink(session, params, source)
+            if (cleanCmdForApi.isNotBlank()) {
+                resolvedUrl = executeCreateLink(session, buildCreateLinkParams(cleanCmdForApi), source)
+            }
+            if (!looksPlayableHttp(resolvedUrl) && item.type == ContentType.VOD) {
+                val fileCmd = resolveTwoStepVodFileCmd(session)
+                if (!fileCmd.isNullOrBlank()) {
+                    val step2Url = executeCreateLink(session, buildCreateLinkParams(fileCmd), source)
+                    if (looksPlayableHttp(step2Url)) {
+                        resolvedUrl = step2Url
+                    }
+                }
+            }
         }
 
         // Some hybrid portals serve series under `type=series` rather than `type=vod`
-        if (resolvedUrl.isBlank() && item.type == ContentType.SERIES) {
-            resolvedUrl = executeCreateLink(session, params + ("type" to "series"), source)
+        if (!looksPlayableHttp(resolvedUrl) && item.type == ContentType.SERIES && cleanCmdForApi.isNotBlank()) {
+            val seriesUrl = executeCreateLink(session, buildCreateLinkParams(cleanCmdForApi, "series"), source)
+            if (looksPlayableHttp(seriesUrl)) {
+                resolvedUrl = seriesUrl
+            }
         }
 
         val directCleaned = normalizePlayableStreamUrl(session.endpointUrl.ifBlank { source.portalUrl }, cleanCmdForApi)
-        val finalUrl = resolvedUrl.ifBlank { directCleaned }
+        val finalUrl = when {
+            looksPlayableHttp(resolvedUrl) -> resolvedUrl
+            looksPlayableHttp(directCleaned) -> directCleaned
+            else -> resolvedUrl.ifBlank { directCleaned }
+        }
         if (finalUrl.isBlank()) {
             error("Unable to resolve playable URL from Stalker create_link")
         }
@@ -1428,7 +1744,8 @@ class StalkerService {
                 profileIndex = session.profileIndex,
                 extraCookies = session.sessionCookies,
                 endpointOverride = session.endpointUrl
-            )
+            ),
+            resolvedAtMs = System.currentTimeMillis()
         )
     }
 

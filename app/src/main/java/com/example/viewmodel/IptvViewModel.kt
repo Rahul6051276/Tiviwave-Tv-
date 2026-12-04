@@ -51,6 +51,7 @@ data class IptvUiState(
     // VOD & Series Selection State
     val selectedVodCategoryId: String = "ALL",
     val selectedSeriesCategoryId: String = "ALL",
+    val syncingCategoryId: String? = null,
     val detailItem: MediaItem? = null,
     val seriesSeasons: List<SeasonGroup> = emptyList(),
     val isLoadingSeasons: Boolean = false,
@@ -60,6 +61,8 @@ data class IptvUiState(
     val playerStream: ResolvedStream? = null,
     val isResolvingPlayerStream: Boolean = false,
     val playerError: String? = null,
+    val playerTargetSeekPositionMs: Long = 0L,
+    val isPlayerSourceStalker: Boolean = false,
     val liveZapQueue: List<MediaItem> = emptyList(),
 
     // Global Progress & Notifications
@@ -106,6 +109,8 @@ class IptvViewModel(application: Application) : AndroidViewModel(application) {
     private var previewJob: Job? = null
     private var playerResolveJob: Job? = null
     private var epgFetchJob: Job? = null
+    private var categorySyncJob: Job? = null
+    private val autoSyncedCategoryKeys = mutableSetOf<String>()
 
     init {
         observeLocalData()
@@ -538,15 +543,105 @@ class IptvViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     // -------------------------------------------------------------------------
-    // MOVIES & WEB SERIES
+    // MOVIES & WEB SERIES (WITH ON-DEMAND STALKER CATEGORY DEEP SYNC)
     // -------------------------------------------------------------------------
 
     fun selectVodCategory(categoryId: String) {
         _uiState.update { it.copy(selectedVodCategoryId = categoryId) }
+        maybeAutoSyncCategoryIfEmpty(categoryId, ContentType.VOD)
     }
 
     fun selectSeriesCategory(categoryId: String) {
         _uiState.update { it.copy(selectedSeriesCategoryId = categoryId) }
+        maybeAutoSyncCategoryIfEmpty(categoryId, ContentType.SERIES)
+    }
+
+    private fun maybeAutoSyncCategoryIfEmpty(compositeCategoryId: String, type: ContentType) {
+        if (compositeCategoryId == "ALL" || compositeCategoryId == "FAVORITES" || compositeCategoryId == "CONTINUE") {
+            return
+        }
+        val state = _uiState.value
+        val category = state.visibleSelectedCategories.firstOrNull { cat ->
+            cat.type == type && ("${cat.sourceId}::${cat.id}" == compositeCategoryId || cat.id == compositeCategoryId)
+        } ?: return
+
+        val source = state.playlists.firstOrNull { it.id == category.sourceId } ?: return
+        if (source.type != SourceType.STALKER) return
+
+        val existingCount = state.visibleMediaItems.count { item ->
+            item.type == type && item.sourceId == category.sourceId && item.categoryId == category.id
+        }
+        val syncKey = "${category.sourceId}::${category.id}"
+        if (existingCount == 0 && autoSyncedCategoryKeys.add(syncKey)) {
+            syncCategoryFromServer(category)
+        }
+    }
+
+    fun syncSelectedCatalogCategory(contentType: ContentType) {
+        val state = _uiState.value
+        val selectedId = if (contentType == ContentType.VOD) {
+            state.selectedVodCategoryId
+        } else {
+            state.selectedSeriesCategoryId
+        }
+        val category = state.visibleSelectedCategories.firstOrNull { cat ->
+            cat.type == contentType && ("${cat.sourceId}::${cat.id}" == selectedId || cat.id == selectedId)
+        }
+        if (category != null) {
+            syncCategoryFromServer(category, showBanner = true)
+        } else {
+            // Sync all visible selected Stalker categories of this type that currently have 0 items
+            val stalkerSourceIds = state.playlists.filter { it.type == SourceType.STALKER }.map { it.id }.toSet()
+            val targetCats = state.visibleSelectedCategories.filter { cat ->
+                cat.type == contentType && cat.sourceId in stalkerSourceIds
+            }
+            if (targetCats.isEmpty()) return
+            categorySyncJob?.cancel()
+            categorySyncJob = viewModelScope.launch {
+                _uiState.update { it.copy(syncingCategoryId = "ALL") }
+                var totalSynced = 0
+                for (cat in targetCats) {
+                    val count = runCatching { repository.syncSingleStalkerCategory(cat) }.getOrDefault(0)
+                    totalSynced += count
+                }
+                _uiState.update {
+                    it.copy(
+                        syncingCategoryId = null,
+                        bannerMessage = if (totalSynced > 0) "Synced $totalSynced ${contentType.label} titles from Stalker portal." else null
+                    )
+                }
+            }
+        }
+    }
+
+    private fun syncCategoryFromServer(category: ContentCategory, showBanner: Boolean = false) {
+        val syncKey = "${category.sourceId}::${category.id}"
+        categorySyncJob?.cancel()
+        categorySyncJob = viewModelScope.launch {
+            _uiState.update { it.copy(syncingCategoryId = syncKey) }
+            runCatching {
+                repository.syncSingleStalkerCategory(category)
+            }.onSuccess { syncedCount ->
+                _uiState.update {
+                    it.copy(
+                        syncingCategoryId = null,
+                        bannerMessage = if (showBanner) {
+                            if (syncedCount > 0) "Loaded $syncedCount titles in ${category.name}."
+                            else "No additional titles returned for ${category.name}."
+                        } else {
+                            it.bannerMessage
+                        }
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        syncingCategoryId = null,
+                        errorMessage = if (showBanner) err.message ?: "Category sync failed" else it.errorMessage
+                    )
+                }
+            }
+        }
     }
 
     fun openMediaDetails(item: MediaItem) {
@@ -593,13 +688,16 @@ class IptvViewModel(application: Application) : AndroidViewModel(application) {
         liveQueue: List<MediaItem> = emptyList(),
         forceRefreshLink: Boolean = false
     ) {
+        val state = _uiState.value
         val queue = if (item.type == ContentType.LIVE) {
             liveQueue.ifEmpty {
-                _uiState.value.visibleMediaItems.filter { it.type == ContentType.LIVE }
+                state.visibleMediaItems.filter { it.type == ContentType.LIVE }
             }
         } else {
             emptyList()
         }
+        val isStalker = state.playlists.firstOrNull { it.id == item.sourceId }?.type == SourceType.STALKER
+        val initialSeekMs = if (item.type == ContentType.LIVE) 0L else item.resumePositionMs.coerceAtLeast(0L)
 
         // Stop preview player resource before entering full screen
         previewJob?.cancel()
@@ -610,6 +708,8 @@ class IptvViewModel(application: Application) : AndroidViewModel(application) {
                 playerStream = null,
                 isResolvingPlayerStream = true,
                 playerError = null,
+                playerTargetSeekPositionMs = initialSeekMs,
+                isPlayerSourceStalker = isStalker,
                 liveZapQueue = queue
             )
         }
@@ -617,8 +717,22 @@ class IptvViewModel(application: Application) : AndroidViewModel(application) {
         resolveAndSetPlayerStream(item, forceRefreshLink)
     }
 
-    fun refreshActivePlayerStream() {
+    /**
+     * Refreshes the active player stream with a brand-new Stalker handshake + `create_link` token
+     * while preserving `resumePositionMs` so seeking/fast-forwarding a movie resumes cleanly at
+     * the exact timestamp instead of failing or resetting to 00:00.
+     */
+    fun refreshActivePlayerStream(resumePositionMs: Long? = null) {
         val current = _uiState.value.playerItem ?: return
+        val preservedPos = if (current.type == ContentType.LIVE) {
+            0L
+        } else {
+            (resumePositionMs ?: _uiState.value.playerTargetSeekPositionMs).coerceAtLeast(0L)
+        }
+        _uiState.update { it.copy(playerTargetSeekPositionMs = preservedPos) }
+        if (current.type != ContentType.LIVE && preservedPos > 5_000L) {
+            saveResumePosition(current.id, preservedPos, current.durationMs)
+        }
         resolveAndSetPlayerStream(current, forceRefreshLink = true)
     }
 
@@ -677,7 +791,9 @@ class IptvViewModel(application: Application) : AndroidViewModel(application) {
                 playerItem = null,
                 playerStream = null,
                 isResolvingPlayerStream = false,
-                playerError = null
+                playerError = null,
+                playerTargetSeekPositionMs = 0L,
+                isPlayerSourceStalker = false
             )
         }
     }

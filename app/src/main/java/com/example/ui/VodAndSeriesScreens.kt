@@ -35,6 +35,7 @@ import androidx.compose.material.icons.filled.AddCircle
 import androidx.compose.material.icons.filled.FilterList
 import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Replay
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.StarBorder
@@ -113,7 +114,9 @@ fun VodOrSeriesGridScreen(
     onReopenFilter: () -> Unit,
     activePlaylistLabel: String = "",
     playlistCount: Int = 0,
-    onOpenPlaylistSwitcher: () -> Unit = {}
+    onOpenPlaylistSwitcher: () -> Unit = {},
+    isSyncingCategory: Boolean = false,
+    onSyncCategory: (() -> Unit)? = null
 ) {
     var sortMode by remember(contentType) { mutableStateOf(CatalogSortMode.LATEST_ADDED) }
 
@@ -123,11 +126,17 @@ fun VodOrSeriesGridScreen(
     val typeItems = remember(items, contentType) {
         items.filter { it.type == contentType }
     }
-    val sortedFilteredItems = remember(typeItems, selectedCategoryId, sortMode) {
+    val uniqueTypeItems = remember(typeItems) {
+        typeItems.distinctBy { item ->
+            val rawKey = item.epgChannelId.ifBlank { item.seriesId }.ifBlank { item.title.lowercase(Locale.US) }
+            "${item.sourceId}::${item.type.name}::$rawKey"
+        }
+    }
+    val sortedFilteredItems = remember(typeItems, uniqueTypeItems, selectedCategoryId, sortMode) {
         val filtered = when (selectedCategoryId) {
-            "ALL" -> typeItems
-            "FAVORITES" -> typeItems.filter { it.isFavorite }
-            "CONTINUE" -> typeItems.filter { it.resumePositionMs > 5_000L }
+            "ALL" -> uniqueTypeItems
+            "FAVORITES" -> uniqueTypeItems.filter { it.isFavorite }
+            "CONTINUE" -> uniqueTypeItems.filter { it.resumePositionMs > 5_000L }
             else -> typeItems.filter { item ->
                 "${item.sourceId}::${item.categoryId}" == selectedCategoryId || item.categoryId == selectedCategoryId
             }
@@ -226,6 +235,34 @@ fun VodOrSeriesGridScreen(
                 )
             }
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                if (isSyncingCategory) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(BroadcastCyanDeep.copy(alpha = 0.25f))
+                            .padding(horizontal = 12.dp, vertical = 7.dp)
+                    ) {
+                        CircularProgressIndicator(
+                            color = BroadcastCyan,
+                            strokeWidth = 2.dp,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = "Loading category...",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = BroadcastCyan
+                        )
+                    }
+                } else if (onSyncCategory != null) {
+                    TvActionButton(
+                        text = if (selectedCategoryId == "ALL") "Sync All" else "Load More",
+                        icon = Icons.Default.Refresh,
+                        onClick = onSyncCategory,
+                        testTag = "${contentType.name.lowercase()}_sync_category_button"
+                    )
+                }
                 if (playlistCount > 1 && activePlaylistLabel.isNotBlank()) {
                     TvActionButton(
                         text = activePlaylistLabel,
@@ -288,13 +325,13 @@ fun VodOrSeriesGridScreen(
 
             item(key = "pill_all") {
                 CategoryFilterPill(
-                    label = "All (${typeItems.size})",
+                    label = "All (${uniqueTypeItems.size})",
                     selected = selectedCategoryId == "ALL",
                     onClick = { onSelectCategory("ALL") },
                     modifier = Modifier.focusRequester(firstPillFocus)
                 )
             }
-            val continueCount = typeItems.count { it.resumePositionMs > 5_000L }
+            val continueCount = uniqueTypeItems.count { it.resumePositionMs > 5_000L }
             if (continueCount > 0) {
                 item(key = "pill_continue") {
                     CategoryFilterPill(
@@ -306,7 +343,7 @@ fun VodOrSeriesGridScreen(
             }
             item(key = "pill_fav") {
                 CategoryFilterPill(
-                    label = "Favorites (${typeItems.count { it.isFavorite }})",
+                    label = "Favorites (${uniqueTypeItems.count { it.isFavorite }})",
                     selected = selectedCategoryId == "FAVORITES",
                     onClick = { onSelectCategory("FAVORITES") }
                 )

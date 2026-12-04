@@ -78,6 +78,7 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.AspectRatioFrameLayout
@@ -1028,12 +1029,15 @@ private fun LivePreviewVideoPlayer(
     var previewError by remember(resolvedStream.url) { mutableStateOf<String?>(null) }
     var isPreviewBuffering by remember(resolvedStream.url) { mutableStateOf(true) }
 
-    val exoPlayer = remember(resolvedStream.url, resolvedStream.headers) {
+    val exoPlayer = remember(resolvedStream.url, resolvedStream.headers, resolvedStream.resolvedAtMs) {
         val dataSourceFactory = buildMedia3DataSourceFactory(resolvedStream.headers)
+        val renderersFactory = DefaultRenderersFactory(context)
+            .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER)
+            .setEnableDecoderFallback(true)
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(8_000, 20_000, 800, 1_500)
             .build()
-        ExoPlayer.Builder(context)
+        ExoPlayer.Builder(context, renderersFactory)
             .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
             .setLoadControl(loadControl)
             .build()

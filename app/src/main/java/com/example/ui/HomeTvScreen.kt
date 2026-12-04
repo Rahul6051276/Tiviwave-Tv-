@@ -120,10 +120,12 @@ fun HomeTvScreen(
             epgByChannelId = uiState.epgByChannelId,
             onZapChannel = viewModel::zapLiveChannel,
             onSwitchLiveChannel = { ch -> viewModel.openFullScreenPlayer(ch, uiState.liveZapQueue) },
-            onRefreshStream = viewModel::refreshActivePlayerStream,
+            onRefreshStream = { resumePosMs -> viewModel.refreshActivePlayerStream(resumePosMs) },
             onToggleFavorite = viewModel::toggleFavorite,
             onSaveResumePosition = viewModel::saveResumePosition,
-            onExitPlayer = viewModel::closeFullScreenPlayer
+            onExitPlayer = viewModel::closeFullScreenPlayer,
+            initialSeekPositionMs = uiState.playerTargetSeekPositionMs,
+            isStalkerSource = uiState.isPlayerSourceStalker
         )
         return
     }
@@ -434,7 +436,11 @@ fun HomeTvScreen(
                         },
                         activePlaylistLabel = uiState.activePlaylistLabel,
                         playlistCount = uiState.playlists.size,
-                        onOpenPlaylistSwitcher = { showPlaylistSwitcher = true }
+                        onOpenPlaylistSwitcher = { showPlaylistSwitcher = true },
+                        isSyncingCategory = uiState.syncingCategoryId != null,
+                        onSyncCategory = if (uiState.playlists.any { it.type == SourceType.STALKER }) {
+                            { viewModel.syncSelectedCatalogCategory(ContentType.VOD) }
+                        } else null
                     )
 
                     TvSection.WEB_SERIES -> VodOrSeriesGridScreen(
@@ -451,7 +457,11 @@ fun HomeTvScreen(
                         },
                         activePlaylistLabel = uiState.activePlaylistLabel,
                         playlistCount = uiState.playlists.size,
-                        onOpenPlaylistSwitcher = { showPlaylistSwitcher = true }
+                        onOpenPlaylistSwitcher = { showPlaylistSwitcher = true },
+                        isSyncingCategory = uiState.syncingCategoryId != null,
+                        onSyncCategory = if (uiState.playlists.any { it.type == SourceType.STALKER }) {
+                            { viewModel.syncSelectedCatalogCategory(ContentType.SERIES) }
+                        } else null
                     )
 
                     TvSection.FAVORITES -> FavoritesScreen(

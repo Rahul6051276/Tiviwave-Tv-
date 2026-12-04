@@ -158,5 +158,6 @@ data class SeasonGroup(
 
 data class ResolvedStream(
     val url: String,
-    val headers: Map<String, String> = emptyMap()
+    val headers: Map<String, String> = emptyMap(),
+    val resolvedAtMs: Long = System.currentTimeMillis()
 )
